@@ -822,11 +822,14 @@
       nbId = cloudId;
       LS.set("slate_nb", nbId);
       history.replaceState(null, "", "#" + encodeURIComponent(nbId));
+      dirty = false;
+      lastSaveOk = true;
+      startPolling();
       setStatus("saved", "Cloud sync on");
-      toast("Cloud sync enabled");
+      toast("Cloud sync on — copy your new code below");
       showModal();
     }catch(e){
-      toast("Cloud blocked on this network — use Export or portable link");
+      toast("Cloud blocked — allow jsonblob.com or try home Wi‑Fi");
     }finally{
       $("#enableCloud").disabled = false;
     }
