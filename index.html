@@ -295,7 +295,7 @@
   const SAVE_MS = 900;
   const RETRY_MAX = 2;
   const CLOUD_TIMEOUT = 6000;
-  const PACKED_MAX = 4800;
+  const PACKED_MAX = 12000;
 
   const mem = {};
   const LS = {
@@ -413,6 +413,53 @@
     while (s.length % 4) s += "=";
     return decodeURIComponent(escape(atob(s)));
   }
+  function bytesToB64url(bytes){
+    let bin = "";
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step){
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+  function b64urlToBytes(str){
+    let s = str.replace(/-/g, "+").replace(/_/g, "/");
+    while (s.length % 4) s += "=";
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  async function gzipText(text){
+    const bytes = new TextEncoder().encode(text);
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  async function gunzipText(uint8){
+    const stream = new Blob([uint8]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return new TextDecoder().decode(await new Response(stream).arrayBuffer());
+  }
+  function packCompact(data){
+    return JSON.stringify([
+      data.updated || Date.now(),
+      data.notes.map(n => [n.title || "", n.body || "", n.updated || 0]),
+    ]);
+  }
+  function unpackCompact(raw){
+    const o = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (Array.isArray(o) && o.length === 2 && Array.isArray(o[1])){
+      return normalize({
+        v: 1,
+        updated: o[0] || Date.now(),
+        notes: o[1].map(row => ({
+          id: uid(),
+          title: row[0] || "",
+          body: row[1] || "",
+          updated: row[2] || o[0] || Date.now(),
+        })),
+      });
+    }
+    return normalize(o);
+  }
   function withTimeout(promise, ms, label){
     return Promise.race([
       promise,
@@ -424,24 +471,31 @@
     return uid() + uid();
   }
 
+  function parsePortableSpec(raw){
+    raw = (raw || "").trim();
+    try{ raw = decodeURIComponent(raw); }catch(e){}
+    const m = raw.match(/^([zdc])[:=](.+)/i);
+    if (m) return { fmt: m[1].toLowerCase(), body: m[2] };
+    return null;
+  }
+
   function parsePackedFromHash(){
     let h = (location.hash || "").replace(/^#/, "");
     try{ h = decodeURIComponent(h); }catch(e){}
-    if (/^d[:=]/i.test(h)) return h.replace(/^d[:=]/i, "");
-    return null;
+    return parsePortableSpec(h);
   }
 
   function parseCode(raw){
     raw = (raw || "").trim();
     if (!raw) return "";
     try{ raw = decodeURIComponent(raw); }catch(e){}
-    if (/^d[:=]/i.test(raw)) return raw;
+    if (/^[zdc][:=]/i.test(raw)) return raw;
     try{
       if (/^https?:\/\//i.test(raw)){
         const u = new URL(raw);
         if (u.hash){
           const inner = decodeURIComponent(u.hash.replace(/^#/, ""));
-          if (/^d[:=]/i.test(inner)) return inner;
+          if (/^[zdc][:=]/i.test(inner)) return inner;
           raw = inner;
         }else if (/jsonBlob/i.test(u.pathname)){
           raw = u.pathname.split("/").pop() || raw;
@@ -451,24 +505,48 @@
     raw = raw.replace(/^#/, "");
     if (raw.includes("#")) raw = raw.split("#").pop();
     if (/^local:/i.test(raw)) return raw.split("?")[0].trim();
-    if (/^d[:=]/i.test(raw)) return raw;
+    if (/^[zdc][:=]/i.test(raw)) return raw;
     raw = raw.replace(/.*jsonBlob\/?/i, "").replace(/.*\//, "").split("?")[0].trim();
     return raw;
   }
 
   function isLocalId(id){ return /^local:/i.test(id || ""); }
-  function isPackedCode(code){ return /^d[:=]/i.test(code || ""); }
+  function isPackedCode(code){ return /^[zdc][:=]/i.test(code || ""); }
   function dataKey(id){ return "slate_data_" + id; }
 
-  function packedLink(){
-    const payload = b64urlEncode(JSON.stringify(data));
-    if (payload.length > PACKED_MAX) return null;
-    return appUrl("d=" + payload);
+  async function encodePortable(notebook){
+    const compact = packCompact(notebook);
+    if (typeof CompressionStream !== "undefined"){
+      try{
+        const gz = await gzipText(compact);
+        return { fmt: "z", body: bytesToB64url(gz) };
+      }catch(e){}
+    }
+    return { fmt: "c", body: b64urlEncode(compact) };
   }
 
-  async function loadPacked(payload){
-    const json = JSON.parse(b64urlDecode(payload.replace(/^d[:=]/i, "")));
-    data = normalize(json);
+  async function decodePortable(spec){
+    const fmt = (spec.fmt || "d").toLowerCase();
+    const body = spec.body || "";
+    if (fmt === "z"){
+      const text = await gunzipText(b64urlToBytes(body));
+      return unpackCompact(text);
+    }
+    if (fmt === "c") return unpackCompact(b64urlDecode(body));
+    return unpackCompact(b64urlDecode(body.replace(/^d[:=]/i, "")));
+  }
+
+  async function packedLink(){
+    const enc = await encodePortable(data);
+    const hash = enc.fmt + "=" + enc.body;
+    if (hash.length > PACKED_MAX) return null;
+    return appUrl(hash);
+  }
+
+  async function loadPacked(spec){
+    const parsed = typeof spec === "string" ? parsePortableSpec(spec) : spec;
+    if (!parsed) throw new Error("bad-packed");
+    data = await decodePortable(parsed);
     nbId = await Storage.createLocal(data);
     return nbId;
   }
@@ -775,15 +853,15 @@
 
   function shareUrl(){ return appUrl(nbId); }
 
-  function showModal(){
+  async function showModal(){
     const local = isLocalId(nbId);
     $("#codeText").textContent = nbId;
     $("#urlText").textContent = shareUrl();
-    const portable = packedLink();
+    const portable = await packedLink();
     $("#copyPortable").style.display = portable ? "" : "none";
     $("#enableCloud").style.display = local ? "" : "none";
     $("#modalDesc").innerHTML = local
-      ? "<b>This device only.</b> Use <b>Export</b> or <b>Copy portable link</b> to move notes (works on work laptops). Optional: <b>Enable cloud sync</b> if your network allows it."
+      ? "<b>This device only.</b> <b>Copy portable link</b> packs notes into a short compressed URL (not secret — anyone with the link can read). Optional: <b>Enable cloud sync</b>."
       : "Cloud notebook — open this page elsewhere and paste the code below. If cloud is blocked at work, use Export instead.";
     scrim.hidden = false;
     scrim.classList.add("show");
@@ -810,8 +888,8 @@
   }
   $("#copyCode").onclick = () => copyText(nbId, "Code");
   $("#copyUrl").onclick = () => copyText(shareUrl(), "Link");
-  $("#copyPortable").onclick = () => {
-    const link = packedLink();
+  $("#copyPortable").onclick = async () => {
+    const link = await packedLink();
     if (!link){ toast("Notebook too large for portable link — use Export"); return; }
     copyText(link, "Portable link");
   };
